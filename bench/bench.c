@@ -271,6 +271,72 @@ static void round2(void) {
     }
 }
 
+static void round3(void) {
+    int shapes[][3] = { { 3072, 1024, 512 }, { 2048, 1024, 128 }, { 1024, 1024, 16 } };
+    cl_int e;
+    cl_program p4 = build("mali4.cl", "-cl-fast-relaxed-math");
+    for (int s = 0; s < 3; s++) {
+        prob P; mkprob(&P, shapes[s][0], shapes[s][2], shapes[s][1]);
+        int M = P.M, N = P.N, K = P.K, KB = K / 32; double flop = 2.0 * M * N * K;
+        printf("\n== round3 M=%d N=%d K=%d ==\n", M, N, K);
+        uint16_t *Xh = malloc((size_t)N * K * 2); for (size_t i = 0; i < (size_t)N * K; i++) Xh[i] = f2h(P.X[i]);
+        uint16_t *Wh = malloc((size_t)M * K * 2);
+        for (int m = 0; m < M; m++) for (int k = 0; k < K; k++) Wh[(size_t)m * K + k] = f2h(P.W[(size_t)m * K + k] * h2f(P.wd[(size_t)m * KB + k / 32]));
+        cl_mem W = buf((size_t)M * K, P.W), wd = buf((size_t)M * KB * 2, P.wd), XH = buf((size_t)N * K * 2, Xh), WH = buf((size_t)M * K * 2, Wh);
+        cl_mem Xq = buf((size_t)N * K, P.Xq), xd = buf((size_t)N * KB * 4, P.xd), D = buf((size_t)N * M * 4, NULL);
+        float *out = malloc((size_t)N * M * 4);
+        int RMs[] = { 2, 4 }, RNs[] = { 4, 8, 16 };
+        for (int a = 0; a < 2; a++) for (int b = 0; b < 3; b++) {
+            int RMv = RMs[a], RNv = RNs[b];
+            char o[128]; snprintf(o, sizeof o, "-cl-fast-relaxed-math -DRM=%d -DRN=%d", RMv, RNv);
+            cl_program p = build("mali3.cl", o); if (!p) continue;
+            const char *names[] = { "u_f16_hred", "u_i8_int" };
+            for (int kidx = 0; kidx < 2; kidx++) {
+                cl_kernel k = clCreateKernel(p, names[kidx], &e); if (e) { printf("%s create err %d\n", names[kidx], e); continue; }
+                int ai = 0;
+                if (kidx == 0) { clSetKernelArg(k, ai++, sizeof W, &W); clSetKernelArg(k, ai++, sizeof wd, &wd); clSetKernelArg(k, ai++, sizeof XH, &XH); }
+                else { clSetKernelArg(k, ai++, sizeof W, &W); clSetKernelArg(k, ai++, sizeof wd, &wd); clSetKernelArg(k, ai++, sizeof Xq, &Xq); clSetKernelArg(k, ai++, sizeof xd, &xd); }
+                clSetKernelArg(k, ai++, sizeof D, &D); clSetKernelArg(k, ai++, 4, &M); clSetKernelArg(k, ai++, 4, &N); clSetKernelArg(k, ai++, 4, &K);
+                size_t g[] = { (size_t)(M + RMv - 1) / RMv, (size_t)(N + RNv - 1) / RNv };
+                double t = run(k, 2, g, NULL, 4);
+                if (t > 0) {
+                    CK(clEnqueueReadBuffer(q, D, 1, 0, (size_t)N * M * 4, out, 0, NULL, NULL));
+                    printf("%-12s %dx%-2d : %8.2f ms %6.1f GOPS err %.2e\n", names[kidx], RMv, RNv, t * 1e3, flop / t * 1e-9, relerr(out, kidx ? P.refq : P.ref, (size_t)N * M));
+                }
+                clReleaseKernel(k); fflush(stdout);
+            }
+            clReleaseProgram(p);
+        }
+        if (p4) {
+            int cfg[][2] = { { 1, 8 }, { 2, 4 }, { 2, 8 }, { 4, 4 }, { 4, 2 }, { 1, 16 } };
+            for (int c = 0; c < 6; c++) for (int f = 0; f < 2; f++) {
+                char nm[64]; snprintf(nm, sizeof nm, "x_%s_%dx%d", f ? "f16" : "i8", cfg[c][0], cfg[c][1]);
+                cl_kernel k = clCreateKernel(p4, nm, &e); if (e) { printf("%s create err %d\n", nm, e); continue; }
+                int ai = 0;
+                if (f) { clSetKernelArg(k, ai++, sizeof WH, &WH); clSetKernelArg(k, ai++, sizeof XH, &XH); }
+                else { clSetKernelArg(k, ai++, sizeof W, &W); clSetKernelArg(k, ai++, sizeof wd, &wd); clSetKernelArg(k, ai++, sizeof Xq, &Xq); clSetKernelArg(k, ai++, sizeof xd, &xd); }
+                clSetKernelArg(k, ai++, sizeof D, &D); clSetKernelArg(k, ai++, 4, &M); clSetKernelArg(k, ai++, 4, &N); clSetKernelArg(k, ai++, 4, &K);
+                size_t g[] = { (size_t)(M + cfg[c][0] - 1) / cfg[c][0], (size_t)(N + cfg[c][1] - 1) / cfg[c][1] };
+                double t = run(k, 2, g, NULL, 4);
+                if (t > 0) {
+                    CK(clEnqueueReadBuffer(q, D, 1, 0, (size_t)N * M * 4, out, 0, NULL, NULL));
+                    printf("%-17s : %8.2f ms %6.1f GOPS err %.2e\n", nm, t * 1e3, flop / t * 1e-9, relerr(out, f ? P.ref : P.refq, (size_t)N * M));
+                }
+                size_t ls[][2] = { { 4, 1 }, { 4, 4 }, { 16, 1 }, { 1, 16 } };
+                for (int li = 0; li < 4; li++) {
+                    if (g[0] % ls[li][0] || g[1] % ls[li][1]) continue;
+                    double tl = run(k, 2, g, ls[li], 3);
+                    if (tl > 0) printf("   lws %2zux%-2zu        : %8.2f ms %6.1f GOPS\n", ls[li][0], ls[li][1], tl * 1e3, flop / tl * 1e-9);
+                }
+                clReleaseKernel(k); fflush(stdout);
+            }
+        }
+        clReleaseMemObject(W); clReleaseMemObject(wd); clReleaseMemObject(XH); clReleaseMemObject(WH); clReleaseMemObject(Xq);
+        clReleaseMemObject(xd); clReleaseMemObject(D); free(out); free(Xh); free(Wh);
+        free(P.W); free(P.wd); free(P.X); free(P.Xq); free(P.xd); free(P.ref); free(P.refq);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) dir = argv[1];
     const char *what = argc > 2 ? argv[2] : "all";
@@ -283,5 +349,6 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "all") || !strcmp(what, "peaks")) peaks();
     if (!strcmp(what, "all") || !strcmp(what, "gemm")) gemms();
     if (!strcmp(what, "round2")) round2();
+    if (!strcmp(what, "round3")) round3();
     return 0;
 }
