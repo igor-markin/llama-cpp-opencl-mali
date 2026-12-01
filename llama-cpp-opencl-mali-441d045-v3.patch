@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 26e65e5b8..2b2fdec22 100644
+index 26e65e5b8..5218fbf10 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -60,10 +60,382 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
@@ -55,7 +55,7 @@ index 26e65e5b8..2b2fdec22 100644
 +    s = DOT4(a1.s89ab,b1.s89ab,s); s = DOT4(a1.scdef,b1.scdef,s);
 +    return s;
 +}
-+#define DOTI4(w,x) (DOT4(as_char4((w).x),as_char4((x).x),0) + DOT4(as_char4((w).y),as_char4((x).y),0) + DOT4(as_char4((w).z),as_char4((x).z),0) + DOT4(as_char4((w).w),as_char4((x).w),0))
++#define DOTI4(A,B) (DOT4(as_char4((A).x),as_char4((B).x),0) + DOT4(as_char4((A).y),as_char4((B).y),0) + DOT4(as_char4((A).z),as_char4((B).z),0) + DOT4(as_char4((A).w),as_char4((B).w),0))
 +kernel void kernel_mali_mm_q8_i8x(global const char *W0, global const half *wd, global const char *X0, global const float *xd, global char *dst0, ulong offd, int M, int N, int K) {
 +  const int r0=get_global_id(0)*2, t0=get_global_id(1)*4; if (r0>=M||t0>=N) return; const int KB=K/32, K4=K/4;
 +  global const int *W = (global const int *)W0; global const int *X = (global const int *)X0; global float *dst = (global float *)(dst0 + offd);
