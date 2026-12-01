@@ -1,6 +1,39 @@
 # bench
 
-Tools used to measure the patch on the Mali-G76.
+Tools used to measure the patch on the Mali-G76 MC4 (r20p0, 806 MHz).
+
+## bench.c: kernel rounds
+
+`bench.c` measures peak fp32/fp16/int8 throughput and read bandwidth, and runs
+rounds of Q8_0 GEMM variants on Qwen3-Embedding-0.6B shapes (K=1024/3072,
+M=1024..3072, N=16..512 tokens). Every variant is checked against a CPU
+reference (`err` = relative L2 error).
+
+```sh
+OCL_ICD_VENDORS=/opt/mali-opencl-hybris/vendors sh run.sh peaks|gemm|round2|round3|round4
+```
+
+| Mode | Kernels | What it showed |
+|---|---|---|
+| `peaks` | — | fp16 FMA 492, int8 `arm_dot` 457 GOPS, read 12.5 GB/s: the GPU itself is strong |
+| `gemm` | `base_mali.cl`, `upstream_q8.cl`, `mali.cl`, `mali_f16.cl` | stock kernel ~4 GOPS, first patch ~20 |
+| `round2`, `round3` | `mali2.cl`, `mali3.cl`, `mali4.cl` | arrays and wide vector accumulators spill on r20p0; explicit scalar registers ~50–90 GOPS |
+| `round4` | `mali5.cl` (from `gen_mali5.py`) | weights repacked once, ARM Compute Library style: 141–148 GOPS (v4) |
+
+`round4` tile = RW weight rows × RT tokens, K step 16, neighbouring row groups
+interleaved by H0. Best on every shape: 4×2 (or 8×2), H0=2, work-group 2×16.
+
+## acl_gemm.cpp: reference from ARM Compute Library
+
+Times `CLGEMM` (f32, f16) and `CLGEMMLowpMatrixMultiplyCore` (int8 → int32)
+from a prebuilt ACL release on the same shapes. ACL v53.3.2 with CLTuner
+"normal": int8 up to 246 GOPS, f16 up to 194, f32 up to 79. ACL's int8 has no
+per-32 block scales, so for Q8_0 it is an upper bound. ACL looks for
+`libOpenCL.so`; on a system with only `libOpenCL.so.1` add a symlink.
+
+## prof_sum.py
+
+Sums `cl_profiling.csv` (build with `GGML_OPENCL_PROFILING=ON`) by kernel.
 
 ## mmbench: Q8_0 matrix-multiply microbenchmark
 
