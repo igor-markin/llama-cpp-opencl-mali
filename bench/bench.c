@@ -218,6 +218,59 @@ static void gemms(void) {
     }
 }
 
+static void round2(void) {
+    int shapes[][3] = { { 3072, 1024, 512 }, { 1024, 3072, 512 }, { 2048, 1024, 128 }, { 1024, 1024, 16 } };
+    int RMs[] = { 1, 2 }, RNs[] = { 8, 16, 32 };
+    cl_int e;
+    for (int s = 0; s < 4; s++) {
+        prob P; mkprob(&P, shapes[s][0], shapes[s][2], shapes[s][1]);
+        int M = P.M, N = P.N, K = P.K, KB = K / 32; double flop = 2.0 * M * N * K;
+        printf("\n== round2 M=%d N=%d K=%d ==\n", M, N, K);
+        uint16_t *Xh = malloc((size_t)N * K * 2); for (size_t i = 0; i < (size_t)N * K; i++) Xh[i] = f2h(P.X[i]);
+        uint16_t *Wh = malloc((size_t)M * K * 2);
+        for (int m = 0; m < M; m++) for (int k = 0; k < K; k++) Wh[(size_t)m * K + k] = f2h(P.W[(size_t)m * K + k] * h2f(P.wd[(size_t)m * KB + k / 32]));
+        cl_mem W = buf((size_t)M * K, P.W), wd = buf((size_t)M * KB * 2, P.wd), XH = buf((size_t)N * K * 2, Xh), WH = buf((size_t)M * K * 2, Wh);
+        cl_mem Xq = buf((size_t)N * K, P.Xq), xd = buf((size_t)N * KB * 4, P.xd), D = buf((size_t)N * M * 4, NULL);
+        float *out = malloc((size_t)N * M * 4);
+        for (int a = 0; a < 2; a++) for (int b = 0; b < 3; b++) {
+            int RMv = RMs[a], RNv = RNs[b];
+            char o[128]; snprintf(o, sizeof o, "-cl-fast-relaxed-math -DRM=%d -DRN=%d", RMv, RNv);
+            cl_program p = build("mali2.cl", o); if (!p) continue;
+            const char *names[] = { "f16_hred", "f16_hacc", "f16_prew", "i8_int", "f16_prew_h8acc" };
+            for (int kidx = 0; kidx < 5; kidx++) {
+                if (kidx == 4 && RMv != 1) continue;
+                cl_kernel k = clCreateKernel(p, names[kidx], &e); if (e) { printf("%s create err %d\n", names[kidx], e); continue; }
+                int ai = 0;
+                if (kidx == 0 || kidx == 1) { clSetKernelArg(k, ai++, sizeof W, &W); clSetKernelArg(k, ai++, sizeof wd, &wd); clSetKernelArg(k, ai++, sizeof XH, &XH); }
+                else if (kidx == 2 || kidx == 4) { clSetKernelArg(k, ai++, sizeof WH, &WH); clSetKernelArg(k, ai++, sizeof XH, &XH); }
+                else { clSetKernelArg(k, ai++, sizeof W, &W); clSetKernelArg(k, ai++, sizeof wd, &wd); clSetKernelArg(k, ai++, sizeof Xq, &Xq); clSetKernelArg(k, ai++, sizeof xd, &xd); }
+                clSetKernelArg(k, ai++, sizeof D, &D); clSetKernelArg(k, ai++, 4, &M); clSetKernelArg(k, ai++, 4, &N); clSetKernelArg(k, ai++, 4, &K);
+                size_t g[] = { (size_t)(M + RMv - 1) / RMv, (size_t)(N + RNv - 1) / RNv };
+                double t = run(k, 2, g, NULL, 4);
+                if (t > 0) {
+                    CK(clEnqueueReadBuffer(q, D, 1, 0, (size_t)N * M * 4, out, 0, NULL, NULL));
+                    printf("%-15s %dx%-2d : %8.2f ms %6.1f GOPS err %.2e\n", names[kidx], RMv, RNv, t * 1e3, flop / t * 1e-9,
+                           relerr(out, kidx == 3 ? P.refq : P.ref, (size_t)N * M));
+                }
+                // work-group sizes for the f16_hred kernel at 2x16 and 2x8
+                if (kidx == 0 && RMv == 2 && (RNv == 16 || RNv == 8)) {
+                    size_t ls[][2] = { { 4, 1 }, { 8, 1 }, { 16, 1 }, { 32, 1 }, { 64, 1 }, { 8, 2 }, { 4, 4 }, { 16, 4 } };
+                    for (int li = 0; li < 8; li++) {
+                        if (g[0] % ls[li][0] || g[1] % ls[li][1]) continue;
+                        double tl = run(k, 2, g, ls[li], 4);
+                        if (tl > 0) printf("   lws %2zux%-2zu        : %8.2f ms %6.1f GOPS\n", ls[li][0], ls[li][1], tl * 1e3, flop / tl * 1e-9);
+                    }
+                }
+                clReleaseKernel(k); fflush(stdout);
+            }
+            clReleaseProgram(p);
+        }
+        clReleaseMemObject(W); clReleaseMemObject(wd); clReleaseMemObject(XH); clReleaseMemObject(WH); clReleaseMemObject(Xq);
+        clReleaseMemObject(xd); clReleaseMemObject(D); free(out); free(Xh); free(Wh);
+        free(P.W); free(P.wd); free(P.X); free(P.Xq); free(P.xd); free(P.ref); free(P.refq);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) dir = argv[1];
     const char *what = argc > 2 ? argv[2] : "all";
@@ -229,5 +282,6 @@ int main(int argc, char **argv) {
     info();
     if (!strcmp(what, "all") || !strcmp(what, "peaks")) peaks();
     if (!strcmp(what, "all") || !strcmp(what, "gemm")) gemms();
+    if (!strcmp(what, "round2")) round2();
     return 0;
 }
