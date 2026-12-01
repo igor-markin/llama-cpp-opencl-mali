@@ -391,6 +391,65 @@ static void round4(void) {
     }
 }
 
+// round5: attention products (see gen_mali6.py)
+static void round5(void) {
+    int shapes[][5] = { { 128, 512, 512, 16, 2 }, { 512, 128, 512, 16, 2 }, { 128, 32, 32, 16, 2 }, { 32, 128, 32, 16, 2 } }; // K M N H r2
+    const char *snames[] = { "KQ n=512", "KQV n=512", "KQ n=32", "KQV n=32" };
+    int tiles[][2] = { { 4, 4 }, { 4, 2 }, { 2, 4 }, { 8, 2 }, { 2, 8 }, { 4, 8 } };
+    const char *vars[] = { "f", "hb", "hh" };
+    cl_int e;
+    cl_program p = build("mali6.cl", "-cl-fast-relaxed-math");
+    if (!p) return;
+    for (int s = 0; s < 4; s++) {
+        int K = shapes[s][0], M = shapes[s][1], N = shapes[s][2], H = shapes[s][3], r2 = shapes[s][4];
+        double flop = 2.0 * K * M * N * H;
+        printf("\n== round5 %s: K=%d M=%d N=%d heads=%d ==\n", snames[s], K, M, N, H);
+        size_t na = (size_t)(H / r2) * M * K, nb = (size_t)H * N * K, nd = (size_t)H * N * M;
+        uint16_t *Ah = malloc(na * 2); float *Af = malloc(na * 4); float *B = malloc(nb * 4); uint16_t *Bh = malloc(nb * 2);
+        for (size_t i = 0; i < na; i++) { Ah[i] = f2h(frand() * 2); Af[i] = h2f(Ah[i]); }
+        for (size_t i = 0; i < nb; i++) { B[i] = frand() * 2; Bh[i] = f2h(B[i]); }
+        float *ref = malloc(nd * 4), *out = malloc(nd * 4);
+        for (int h = 0; h < H; h++) for (int n = 0; n < N; n++) for (int m = 0; m < M; m++) {
+            double acc = 0; const float *a = Af + ((size_t)(h / r2) * M + m) * K, *b = B + ((size_t)h * N + n) * K;
+            for (int k = 0; k < K; k++) acc += (double)a[k] * b[k];
+            ref[((size_t)h * N + n) * M + m] = acc;
+        }
+        cl_mem dA = buf(na * 2, Ah), dB = buf(nb * 4, B), dBh = buf(nb * 2, Bh), dD = buf(nd * 4, NULL);
+        { // conversion cost
+            cl_kernel k = clCreateKernel(p, "cvt_h", &e); int n = (int)nb;
+            clSetKernelArg(k, 0, sizeof dB, &dB); clSetKernelArg(k, 1, sizeof dBh, &dBh); clSetKernelArg(k, 2, 4, &n);
+            size_t g = (nb + 7) / 8; double t = run(k, 1, &g, NULL, 6);
+            printf("cvt_h (B f32->f16)            : %7.3f ms\n", t * 1e3); clReleaseKernel(k);
+        }
+        double best = 0; char bestn[96] = "";
+        for (int v = 0; v < 3; v++) for (int ti = 0; ti < 6; ti++) {
+            int TM = tiles[ti][0], TN = tiles[ti][1];
+            char nm[64]; snprintf(nm, sizeof nm, "a_%s_%dx%d", vars[v], TM, TN);
+            cl_kernel k = clCreateKernel(p, nm, &e); if (e) { printf("%s create err %d\n", nm, e); continue; }
+            cl_mem bb = v == 2 ? dBh : dB;
+            clSetKernelArg(k, 0, sizeof dA, &dA); clSetKernelArg(k, 1, sizeof bb, &bb); clSetKernelArg(k, 2, sizeof dD, &dD);
+            clSetKernelArg(k, 3, 4, &K); clSetKernelArg(k, 4, 4, &M); clSetKernelArg(k, 5, 4, &N); clSetKernelArg(k, 6, 4, &r2);
+            size_t ls[][3] = { { 0, 0, 0 }, { 4, 4, 1 }, { 2, 16, 1 }, { 8, 8, 1 }, { 16, 2, 1 }, { 8, 4, 1 }, { 4, 16, 1 } };
+            for (int li = 0; li < 7; li++) {
+                size_t g[3] = { (size_t)(M + TM - 1) / TM, (size_t)(N + TN - 1) / TN, (size_t)H };
+                if (li) { g[0] = (g[0] + ls[li][0] - 1) / ls[li][0] * ls[li][0]; g[1] = (g[1] + ls[li][1] - 1) / ls[li][1] * ls[li][1]; }
+                double t = run(k, 3, g, li ? ls[li] : NULL, 6);
+                if (t <= 0) continue;
+                double gops = flop / t * 1e-9;
+                printf("%-10s lws %2zux%-2zu : %7.3f ms %6.1f GOPS", nm, ls[li][0], ls[li][1], t * 1e3, gops);
+                if (li == 0) { CK(clEnqueueReadBuffer(q, dD, 1, 0, nd * 4, out, 0, NULL, NULL)); printf(" err %.2e", relerr(out, ref, nd)); }
+                printf("\n");
+                if (gops > best) { best = gops; snprintf(bestn, sizeof bestn, "%s lws %zux%zu", nm, ls[li][0], ls[li][1]); }
+            }
+            clReleaseKernel(k); fflush(stdout);
+        }
+        printf("BEST %s: %s %.1f GOPS\n", snames[s], bestn, best);
+        clReleaseMemObject(dA); clReleaseMemObject(dB); clReleaseMemObject(dBh); clReleaseMemObject(dD);
+        free(Ah); free(Af); free(B); free(Bh); free(ref); free(out);
+    }
+    clReleaseProgram(p);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) dir = argv[1];
     const char *what = argc > 2 ? argv[2] : "all";
@@ -405,5 +464,6 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "round2")) round2();
     if (!strcmp(what, "round3")) round3();
     if (!strcmp(what, "round4")) round4();
+    if (!strcmp(what, "round5")) round5();
     return 0;
 }
