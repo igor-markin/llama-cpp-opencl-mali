@@ -57,10 +57,10 @@ int main(int argc, char **argv) {
         for (int dt = 0; dt < 3; dt++) {
             CLTensor a, b, d;
             if (dt < 2) {
-                DataType t = dt == 0 ? DataType::F32 : DataType::F16;
-                a.allocator()->init(TensorInfo(TensorShape(K, N), 1, t));
-                b.allocator()->init(TensorInfo(TensorShape(M, K), 1, t));
-                d.allocator()->init(TensorInfo(TensorShape(M, N), 1, t));
+                DataType ty = dt == 0 ? DataType::F32 : DataType::F16;
+                a.allocator()->init(TensorInfo(TensorShape(K, N), 1, ty));
+                b.allocator()->init(TensorInfo(TensorShape(M, K), 1, ty));
+                d.allocator()->init(TensorInfo(TensorShape(M, N), 1, ty));
                 CLGEMM gemm;
                 gemm.configure(&a, &b, nullptr, &d, 1.0f, 0.0f, GEMMInfo(false, false, true /* reshape_b_only_on_first_run */));
                 a.allocator()->allocate(); b.allocator()->allocate(); d.allocator()->allocate();
