@@ -121,15 +121,17 @@ Qwen3-Embedding-0.6B Q8_0, `llama-server --embedding --pooling last`, same
 phone, 57 queries and 10 document chunks (282 tokens on average). The CPU
 column is the same model on the CPU with KleidiAI (8 threads).
 
-| | first patch | v3 (i8x) | v4 | CPU + KleidiAI |
+| | first kernel (`MALI_MM=f32`) | v3 (i8x) | v4 | CPU + KleidiAI |
 |---|---|---|---|---|
 | Query | 1.81 s | 0.67 s | **0.37 s** | 0.17 s |
 | Document chunk | 16.5 s | 6.9 s | **3.3 s** | 1.4 s |
 | Q8_0 matrix multiply | ~20 GOPS | ~60 GOPS | ~145 GOPS | ~155 GOPS |
-| Server RAM | 1832 MB | | 1703 MB | 1381 MB |
-| Peak SoC temperature | 46 °C | | 47 °C | 83 °C |
+| Server RAM | 1832 MB¹ | | 1703 MB | 1381 MB |
+| Peak SoC temperature | 46 °C¹ | | 47 °C | 83 °C |
 
-Vectors: v4 matches v3 exactly (cosine 1.0000) and the first patch, which kept
+¹ First patch release, measured on a slightly different set (query 2.3 s, chunk 17.6 s there).
+
+Vectors: v4 matches v3 exactly (cosine 1.0000) and the first kernel, which kept
 float32 activations, at 0.9995 (queries) and 0.9996 (chunks). The first patch
 was 0.9996 to an fp32 reference; KleidiAI on the CPU was 0.984.
 
