@@ -10,9 +10,9 @@ giving glibc programs access to the Android OpenCL driver.
 Base commit: [`441d045`](https://github.com/ggml-org/llama.cpp/commit/441d0459869d534e94919e61c2193b4b7e8ef4a4)
 (2026-12-01). Only `ggml/src/ggml-opencl/ggml-opencl.cpp` is changed.
 
-**Status: experimental.** Current version: `llama-cpp-opencl-mali-441d045-v4.patch`
-(full patch against `441d045`; `v3-to-v4.diff` is the step from v3). The patch
-produces correct results on Mali. On this phone v4 is about 2× slower than the
+**Status: experimental.** Current version: `llama-cpp-opencl-mali-441d045-v5.patch`
+(full patch against `441d045`; `v4-to-v5.diff` is the step from v4). The patch
+produces correct results on Mali. On this phone v5 is about 1.8–1.9× slower than the
 CPU with KleidiAI, but runs much cooler and leaves the CPU free
 (see [Results](#results)). Earlier versions are kept for reference.
 
@@ -54,6 +54,11 @@ CPU with KleidiAI, but runs much cooler and leaves the CPU free
   the weights. `GGML_OPENCL_MALI_RS=0` turns it off,
   `GGML_OPENCL_MALI_RS_LWS=AxB` sets the work-group, attention uses 4×4
   (`GGML_OPENCL_MALI_ATT_LWS`).
+- **v5: fp16 attention.** The KQ and KQV products convert Q (or the softmax
+  output) to fp16 first and multiply in fp16 by 8, summing in float
+  (`kernel_mali_att3_f16`, 4×4 per work-item, work-group 2×16): about 80 GOPS
+  instead of ~20–25. `GGML_OPENCL_MALI_ATT=2` returns to the v4 kernel.
+  One-token Q8_0 products go to the GPU only for repacked weights.
 - **Profiling.** With `GGML_OPENCL_PROFILING=ON`, falls back to
   `CL_PROFILING_COMMAND_END` when `COMMAND_COMPLETE` is unsupported (-30).
 - **Diagnostics.** On an enqueue error Mali logs the kernel name, global and
@@ -64,7 +69,7 @@ CPU with KleidiAI, but runs much cooler and leaves the CPU free
 ```sh
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout 441d0459869d534e94919e61c2193b4b7e8ef4a4
-git apply /path/to/llama-cpp-opencl-mali-441d045-v4.patch
+git apply /path/to/llama-cpp-opencl-mali-441d045-v5.patch
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF \
@@ -121,17 +126,18 @@ Qwen3-Embedding-0.6B Q8_0, `llama-server --embedding --pooling last`, same
 phone, 57 queries and 10 document chunks (282 tokens on average). The CPU
 column is the same model on the CPU with KleidiAI (8 threads).
 
-| | first kernel (`MALI_MM=f32`) | v3 (i8x) | v4 | CPU + KleidiAI |
-|---|---|---|---|---|
-| Query | 1.81 s | 0.67 s | **0.37 s** | 0.17 s |
-| Document chunk | 16.5 s | 6.9 s | **3.3 s** | 1.4 s |
-| Q8_0 matrix multiply | ~20 GOPS | ~60 GOPS | ~145 GOPS | ~155 GOPS |
-| Server RAM | 1832 MB¹ | | 1703 MB | 1381 MB |
-| Peak SoC temperature | 46 °C¹ | | 47 °C | 83 °C |
+| | first kernel (`MALI_MM=f32`) | v3 (i8x) | v4 | v5 | CPU + KleidiAI |
+|---|---|---|---|---|---|
+| Query | 1.81 s | 0.67 s | 0.37 s | **0.32 s** | 0.17 s |
+| Document chunk | 16.5 s | 6.9 s | 3.3 s | **2.6 s** | 1.4 s |
+| Q8_0 matrix multiply | ~20 GOPS | ~60 GOPS | ~145 GOPS | ~145 GOPS | ~155 GOPS |
+| Attention products | | ~20 GOPS | ~20–25 GOPS | ~80 GOPS | |
+| Server RAM | 1832 MB¹ | | 1703 MB | 1759 MB | 1381 MB |
+| Peak SoC temperature | 46 °C¹ | | 47 °C | 54 °C | 83 °C |
 
 ¹ First patch release, measured on a slightly different set (query 2.3 s, chunk 17.6 s there).
 
-Vectors: v4 matches v3 exactly (cosine 1.0000) and the first kernel, which kept
+Vectors: v5 is at cosine ≥ 0.9992 to v4 (fp16 attention). v4 matches v3 exactly (cosine 1.0000) and the first kernel, which kept
 float32 activations, at 0.9995 (queries) and 0.9996 (chunks). The first patch
 was 0.9996 to an fp32 reference; KleidiAI on the CPU was 0.984.
 
