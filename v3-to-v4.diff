@@ -1,0 +1,233 @@
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -365,11 +365,56 @@
+ #define LD1_H(p,k) vload_half(0, (p) + (k))
+ #define LD8_F(p,k) vload8(0, (p) + (k))
+ #define LD1_F(p,k) ((p)[k])
++// v4: weights repacked once at load (ARM Compute Library "reshaped RHS" style): groups of 4 rows,
++// each 16-byte K slice of the 4 rows contiguous, neighbouring groups interleaved in pairs (H0=2).
++//   qr[(g/2)][K/16][4][g%2][16],  dr[g][K/32][4]
++kernel void kernel_mali_rs_q8(global const char *q, global const half *d, global char *qr, global half *dr, int K, int inv) {
++  const int k16 = get_global_id(0), g = get_global_id(1); const int K16 = K/16, KB = K/32;
++  for (int r = 0; r < 4; r++) {
++    global const char *src = q + (size_t)(g*4+r)*K + k16*16;
++    global char *rs = qr + ((((size_t)(g/2)*K16 + k16)*4 + r)*2 + (g%2))*16;
++    if (inv) vstore16(vload16(0, (global const char *)rs), 0, (global char *)src); else vstore16(vload16(0, src), 0, rs);
++    if ((k16 & 1) == 0) {
++      const int kb = k16/2;
++      if (inv) ((global half *)d)[(size_t)(g*4+r)*KB + kb] = dr[((size_t)g*KB + kb)*4 + r];
++      else dr[((size_t)g*KB + kb)*4 + r] = d[(size_t)(g*4+r)*KB + kb];
++    }
++  }
++}
++#define D16(a,b) (DOT4((a).s0123,(b).s0123,0)+DOT4((a).s4567,(b).s4567,0)+DOT4((a).s89ab,(b).s89ab,0)+DOT4((a).scdef,(b).scdef,0))
++#define RS_ROW(r) { const char16 w = vload16(0, wp + ((size_t)k16*8 + (r)*2)*16); s##r##_0 += D16(w, x0); s##r##_1 += D16(w, x1); }
++kernel void kernel_mali_mm_q8_rs(global const char *Wr, global const half *wdr, global const char *X, global const float *xd, global char *dst0, ulong offd, int M, int N, int K) {
++  const int g = get_global_id(0), t0 = get_global_id(1)*2; const int r0 = g*4; if (r0>=M||t0>=N) return;
++  const int KB = K/32;
++  global float *dst = (global float *)(dst0 + offd);
++  global const char *wp = Wr + ((size_t)(g/2)*(K/16)*8 + (g%2))*16;
++  global const half *dp = wdr + (size_t)g*KB*4;
++  global const char *x0p = X + (size_t)t0*K; global const float *e0p = xd + (size_t)t0*KB;
++  global const char *x1p = X + (size_t)min(t0+1,N-1)*K; global const float *e1p = xd + (size_t)min(t0+1,N-1)*KB;
++  float a0_0=0.0f, a0_1=0.0f, a1_0=0.0f, a1_1=0.0f, a2_0=0.0f, a2_1=0.0f, a3_0=0.0f, a3_1=0.0f;
++  for (int kb=0; kb<KB; kb++) {
++    int s0_0=0, s0_1=0, s1_0=0, s1_1=0, s2_0=0, s2_1=0, s3_0=0, s3_1=0;
++    for (int h=0; h<2; h++) { const int k16 = kb*2+h;
++      const char16 x0 = vload16(k16, x0p);
++      const char16 x1 = vload16(k16, x1p);
++      RS_ROW(0) RS_ROW(1) RS_ROW(2) RS_ROW(3)
++    }
++    const float4 ws = vload_half4(kb, dp);
++    const float xs0 = e0p[kb], xs1 = e1p[kb];
++    a0_0 = mad((float)s0_0, ws.s0*xs0, a0_0); a0_1 = mad((float)s0_1, ws.s0*xs1, a0_1);
++    a1_0 = mad((float)s1_0, ws.s1*xs0, a1_0); a1_1 = mad((float)s1_1, ws.s1*xs1, a1_1);
++    a2_0 = mad((float)s2_0, ws.s2*xs0, a2_0); a2_1 = mad((float)s2_1, ws.s2*xs1, a2_1);
++    a3_0 = mad((float)s3_0, ws.s3*xs0, a3_0); a3_1 = mad((float)s3_1, ws.s3*xs1, a3_1);
++  }
++  vstore4((float4)(a0_0,a1_0,a2_0,a3_0), 0, dst + (size_t)t0*M + r0);
++  if (t0+1<N) vstore4((float4)(a0_1,a1_1,a2_1,a3_1), 0, dst + (size_t)(t0+1)*M + r0);
++}
+ ATT_KERNEL(kernel_mali_mm_f16_f32_strided, half, LD8_H, LD1_H)
+ ATT_KERNEL(kernel_mali_mm_f32_f32_strided, float, LD8_F, LD1_F)
+ )MALICL";
+ 
+ static int g_mali_mm_mode = 0;   // 0 = f32 (old kernel), 1 = i8, 2 = f16
++static bool g_mali_rs = true;    // v4: repack Q8_0 weights at load (GGML_OPENCL_MALI_RS=0 disables)
+ static int g_mali_rm = 2, g_mali_rn = 16;
+ 
+ static const char * g_mali_mm_q8_0_src = R"MALICL(
+@@ -1638,7 +1683,7 @@
+     ggml_cl_buffer prealloc_mali_qa, prealloc_mali_da;
+     cl_kernel kernel_mali_mm_f16_strided = nullptr, kernel_mali_mm_f32_strided = nullptr;
+     cl_kernel kernel_mali_att2_f16 = nullptr, kernel_mali_att2_f32 = nullptr;
+-    cl_kernel kernel_mali_mm_q8_i8x = nullptr;
++    cl_kernel kernel_mali_mm_q8_i8x = nullptr, kernel_mali_mm_q8_rs = nullptr, kernel_mali_rs_q8 = nullptr;
+     cl_kernel kernel_mul_mm_q4_k_f32_l4_lm;
+     cl_kernel kernel_mul_mm_q5_k_f32_l4_lm;
+     cl_kernel kernel_mul_mm_q6_k_f32_l4_lm;
+@@ -4849,6 +4894,14 @@
+             if (err != CL_SUCCESS) backend_ctx->kernel_mali_mm_q8_i8 = nullptr;
+             backend_ctx->kernel_mali_mm_q8_i8x = clCreateKernel(prog, "kernel_mali_mm_q8_i8x", &err);
+             if (err != CL_SUCCESS) backend_ctx->kernel_mali_mm_q8_i8x = nullptr;
++            if (const char * e = getenv("GGML_OPENCL_MALI_RS")) g_mali_rs = atoi(e) != 0;
++            if (g_mali_rs) {
++                backend_ctx->kernel_mali_rs_q8 = clCreateKernel(prog, "kernel_mali_rs_q8", &err);
++                if (err != CL_SUCCESS) backend_ctx->kernel_mali_rs_q8 = nullptr;
++                backend_ctx->kernel_mali_mm_q8_rs = clCreateKernel(prog, "kernel_mali_mm_q8_rs", &err);
++                if (err != CL_SUCCESS) backend_ctx->kernel_mali_mm_q8_rs = nullptr;
++                if (!backend_ctx->kernel_mali_rs_q8 || !backend_ctx->kernel_mali_mm_q8_rs) g_mali_rs = false;
++            }
+             backend_ctx->kernel_mali_mm_q8_f16 = clCreateKernel(prog, "kernel_mali_mm_q8_f16", &err);
+             if (err != CL_SUCCESS) backend_ctx->kernel_mali_mm_q8_f16 = nullptr;
+             backend_ctx->kernel_mali_cvt_f16 = clCreateKernel(prog, "kernel_mali_cvt_f16", &err);
+@@ -4864,6 +4917,7 @@
+                 if (err != CL_SUCCESS) backend_ctx->kernel_mali_att2_f32 = nullptr;
+             }
+         }
++        GGML_LOG_INFO("ggml_opencl: mali repacked q8_0 weights (v4): %s\n", g_mali_rs ? "on" : "off");
+         GGML_LOG_INFO("ggml_opencl: mali mm mode %s, block %dx%d, i8 %s, f16 %s\n",
+             g_mali_mm_mode == 1 ? "i8" : g_mali_mm_mode == 3 ? "i8x" : g_mali_mm_mode == 2 ? "f16" : "f32", g_mali_rm, g_mali_rn,
+             backend_ctx->kernel_mali_mm_q8_i8 ? "ok" : "unavailable", backend_ctx->kernel_mali_mm_q8_f16 ? "ok" : "unavailable");
+@@ -11064,6 +11118,7 @@
+ 
+     size_t size_q = 0;
+     size_t size_d = 0;
++    bool mali_rs = false; // q/d hold the v4 repacked layout (kernel_mali_rs_q8)
+ 
+     ~ggml_tensor_extra_cl_q8_0() {
+         reset();
+@@ -11089,6 +11144,7 @@
+         // that wraps around q and d to utilize image access path.
+         q_img = nullptr;
+         d_img = nullptr;
++        mali_rs = false;
+         size_q = 0;
+         size_d = 0;
+     }
+@@ -13488,7 +13544,7 @@
+                         s0->nb[0] == ggml_type_size(s0->type) && s1->nb[0] == sizeof(float) &&
+                         s1->ne[2] % s0->ne[2] == 0 && s1->ne[3] % s0->ne[3] == 0) ||
+                     (s0->type == GGML_TYPE_Q8_0 && s0->ne[0] % 32 == 0 && ggml_is_contiguous(s0) && ggml_is_contiguous(s1) &&
+-                        s0->ne[2] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 && s1->ne[1] > 1));
++                        s0->ne[2] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 && (s1->ne[1] > 1 || g_mali_rs)));
+                 if (!v2_ok && (s0->ne[0] % 16 != 0 || s1->ne[1] <= 1)) {
+                     return false;
+                 }
+@@ -16384,6 +16440,32 @@
+         tensor->extra = extra;
+         ctx->q8_0_soa_tensors.insert(tensor);
+ 
++        // Mali v4: repack 2D block weights in place for kernel_mali_mm_q8_rs.
++        if (g_cl_is_mali && g_mali_rs && backend_ctx->kernel_mali_rs_q8 && offset == 0 && size == ggml_nbytes(tensor) &&
++            (strncmp(tensor->name, "blk.", 4) == 0 || getenv("GGML_OPENCL_MALI_RS_ALL")) && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
++            tensor->ne[0] % 32 == 0 && tensor->ne[1] % 8 == 0) {
++            int K = (int)tensor->ne[0], inv = 0;
++            cl_mem tq = clCreateBuffer(context, CL_MEM_READ_WRITE, size_q, NULL, &err); CL_CHECK(err);
++            cl_mem td = clCreateBuffer(context, CL_MEM_READ_WRITE, size_d, NULL, &err); CL_CHECK(err);
++            CL_CHECK(clEnqueueCopyBuffer(queue, extra->q, tq, 0, 0, size_q, 0, NULL, NULL));
++            CL_CHECK(clEnqueueCopyBuffer(queue, extra->d, td, 0, 0, size_d, 0, NULL, NULL));
++            cl_kernel rk = backend_ctx->kernel_mali_rs_q8;
++            CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem), &tq));
++            CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem), &td));
++            CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_mem), &extra->q));
++            CL_CHECK(clSetKernelArg(rk, 3, sizeof(cl_mem), &extra->d));
++            CL_CHECK(clSetKernelArg(rk, 4, sizeof(int), &K));
++            CL_CHECK(clSetKernelArg(rk, 5, sizeof(int), &inv));
++            size_t rg[3] = {(size_t)(K/16), (size_t)(tensor->ne[1]/4), 1};
++            cl_event revt;
++            CL_CHECK(clEnqueueNDRangeKernel(queue, rk, 2, NULL, rg, NULL, 0, NULL, &revt));
++            CL_CHECK(clWaitForEvents(1, &revt));
++            CL_CHECK(clReleaseEvent(revt));
++            CL_CHECK(clReleaseMemObject(tq));
++            CL_CHECK(clReleaseMemObject(td));
++            extra->mali_rs = true;
++        }
++
+         // Generic dp4a MoE path (opt-in GGML_OPENCL_Q8_MOE_DP4A)
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+         {
+@@ -18382,9 +18464,27 @@
+             return;
+         }
+ #endif
++        cl_mem rs_q = extra->q, rs_d = extra->d, rs_tq = nullptr, rs_td = nullptr;
++        if (extra->mali_rs) { // undo the Mali v4 repack into temporaries
++            cl_int err;
++            int K = (int)extra_src->ne[0], inv = 1;
++            size_t sq = ggml_nelements(extra_src), sd = ggml_nelements(extra_src)/32*sizeof(ggml_fp16_t);
++            rs_tq = clCreateBuffer(context, CL_MEM_READ_WRITE, sq, NULL, &err); CL_CHECK(err);
++            rs_td = clCreateBuffer(context, CL_MEM_READ_WRITE, sd, NULL, &err); CL_CHECK(err);
++            cl_kernel rk = backend_ctx->kernel_mali_rs_q8;
++            CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem), &rs_tq));
++            CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem), &rs_td));
++            CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_mem), &extra->q));
++            CL_CHECK(clSetKernelArg(rk, 3, sizeof(cl_mem), &extra->d));
++            CL_CHECK(clSetKernelArg(rk, 4, sizeof(int), &K));
++            CL_CHECK(clSetKernelArg(rk, 5, sizeof(int), &inv));
++            size_t rg[3] = {(size_t)(K/16), (size_t)(extra_src->ne[1]/4), 1};
++            CL_CHECK(clEnqueueNDRangeKernel(queue, rk, 2, NULL, rg, NULL, 0, NULL, NULL));
++            rs_q = rs_tq; rs_d = rs_td;
++        }
+         cl_kernel kernel = backend_ctx->kernel_restore_block_q8_0;
+-        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra->q));
+-        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &extra->d));
++        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &rs_q));
++        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &rs_d));
+         CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem), &data_device));
+ 
+         size_t global_work_size[] = {(size_t)ggml_nelements(tensor)/ggml_blck_size(tensor->type), 1, 1};
+@@ -18397,6 +18497,7 @@
+         CL_CHECK(clEnqueueReadBuffer(
+             queue, data_device, CL_TRUE, offset,
+             size, data, 0, NULL, NULL));
++        if (rs_tq) { CL_CHECK(clReleaseMemObject(rs_tq)); CL_CHECK(clReleaseMemObject(rs_td)); }
+         CL_CHECK(clReleaseMemObject(data_device));
+         return;
+     }
+@@ -33713,6 +33814,45 @@
+         return;
+     }
+ 
++    // Mali v4: weights repacked at load time can only be multiplied by kernel_mali_mm_q8_rs.
++    if (src0t == GGML_TYPE_Q8_0 && ggml_cl_is_q8_0_soa(src0) &&
++        ((ggml_tensor_extra_cl_q8_0 *)(src0->view_src ? src0->view_src : src0)->extra)->mali_rs) {
++        GGML_ASSERT(src0->view_src == nullptr && src1t == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
++                    src1->ne[2] == 1 && src1->ne[3] == 1 && "mali v4: unsupported mul_mat with repacked weights");
++        ggml_tensor_extra_cl_q8_0 * e0 = (ggml_tensor_extra_cl_q8_0 *)src0->extra;
++        ggml_tensor_extra_cl * e1 = (ggml_tensor_extra_cl *)src1->extra;
++        ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *)dst->extra;
++        cl_ulong off1 = e1->offset + src1->view_offs, offd = ed->offset + dst->view_offs;
++        const int M = src0->ne[1], N = src1->ne[1], K = src0->ne[0];
++        backend_ctx->prealloc_mali_qa.allocate(backend_ctx->context, (size_t)N*K);
++        backend_ctx->prealloc_mali_da.allocate(backend_ctx->context, (size_t)N*(K/32)*sizeof(float));
++        cl_kernel qk = backend_ctx->kernel_mali_quant_q8;
++        CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem),   &e1->data_device));
++        CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_ulong), &off1));
++        CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem),   &backend_ctx->prealloc_mali_qa.buffer));
++        CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_mem),   &backend_ctx->prealloc_mali_da.buffer));
++        CL_CHECK(clSetKernelArg(qk, 4, sizeof(int),      &K));
++        size_t qg[] = {(size_t)(K/32), (size_t)N, 1};
++        backend_ctx->enqueue_ndrange_kernel(qk, 2, qg, NULL, dst);
++        cl_kernel kernel = backend_ctx->kernel_mali_mm_q8_rs;
++        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &e0->q));
++        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &e0->d));
++        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &backend_ctx->prealloc_mali_qa.buffer));
++        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &backend_ctx->prealloc_mali_da.buffer));
++        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &ed->data_device));
++        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &offd));
++        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &M));
++        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &N));
++        CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &K));
++        static size_t rs_lx = 2, rs_ly = 16;
++        static bool rs_once = [] { if (const char * e = getenv("GGML_OPENCL_MALI_RS_LWS")) sscanf(e, "%zux%zu", &rs_lx, &rs_ly); return true; }();
++        (void)rs_once;
++        size_t lx[] = {rs_lx, rs_ly, 1};
++        size_t gx[] = {(size_t)CEIL_DIV(M/4, (int)rs_lx)*rs_lx, (size_t)CEIL_DIV(CEIL_DIV(N, 2), (int)rs_ly)*rs_ly, 1};
++        backend_ctx->enqueue_ndrange_kernel(kernel, 2, gx, lx, dst);
++        return;
++    }
++
+     // quant kv without FA
+     // used for non-contiguous src0 (the usual head-major permuted K view when n_head_kv>1)
+     // AND for the contiguous case that occurs when n_head_kv==1 (e.g. Gemma-4 E2B)
