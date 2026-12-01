@@ -337,6 +337,60 @@ static void round3(void) {
     }
 }
 
+// round4: ACL-style reshaped weights (see gen_mali5.py)
+static void round4(void) {
+    int shapes[][3] = { { 3072, 1024, 512 }, { 1024, 3072, 512 }, { 2048, 1024, 128 }, { 1024, 1024, 16 }, { 3072, 1024, 94 } };
+    int tiles[][2] = { { 4, 4 }, { 4, 2 }, { 2, 4 }, { 2, 8 }, { 8, 2 }, { 4, 1 } };
+    int H0s[] = { 1, 2, 4 };
+    cl_int e;
+    for (int s = 0; s < 5; s++) {
+        prob P; mkprob(&P, shapes[s][0], shapes[s][2], shapes[s][1]);
+        int M = P.M, N = P.N, K = P.K, KB = K / 32, K16 = K / 16; double flop = 2.0 * M * N * K;
+        printf("\n== round4 M=%d N=%d K=%d ==\n", M, N, K);
+        cl_mem Xq = buf((size_t)N * K, P.Xq), xd = buf((size_t)N * KB * 4, P.xd), D = buf((size_t)N * M * 4, NULL);
+        float *out = malloc((size_t)N * M * 4);
+        int8_t *Wr = malloc((size_t)M * K + 64 * K); uint16_t *wdr = malloc((size_t)(M + 8) * KB * 2);
+        double best = 0; char bestn[96] = "";
+        for (int ti = 0; ti < 6; ti++) for (int hi = 0; hi < 3; hi++) {
+            int RW = tiles[ti][0], RT = tiles[ti][1], H0 = H0s[hi];
+            int G = M / RW; if (G % H0) continue;
+            for (int g = 0; g < G; g++) for (int k16 = 0; k16 < K16; k16++) for (int r = 0; r < RW; r++)
+                memcpy(Wr + ((((size_t)(g / H0) * K16 + k16) * RW + r) * H0 + g % H0) * 16, P.W + (size_t)(g * RW + r) * K + k16 * 16, 16);
+            for (int g = 0; g < G; g++) for (int kb = 0; kb < KB; kb++) for (int r = 0; r < RW; r++)
+                wdr[((size_t)g * KB + kb) * RW + r] = P.wd[(size_t)(g * RW + r) * KB + kb];
+            cl_mem W = buf((size_t)M * K, Wr), WD = buf((size_t)M * KB * 2, wdr);
+            char o[128]; snprintf(o, sizeof o, "-cl-fast-relaxed-math -DH0=%d", H0);
+            cl_program p = build("mali5.cl", o);
+            char nm[64]; snprintf(nm, sizeof nm, "r_i8_%dx%d", RW, RT);
+            cl_kernel k = p ? clCreateKernel(p, nm, &e) : NULL;
+            if (k && !e) {
+                int ai = 0;
+                clSetKernelArg(k, ai++, sizeof W, &W); clSetKernelArg(k, ai++, sizeof WD, &WD); clSetKernelArg(k, ai++, sizeof Xq, &Xq); clSetKernelArg(k, ai++, sizeof xd, &xd);
+                clSetKernelArg(k, ai++, sizeof D, &D); clSetKernelArg(k, ai++, 4, &M); clSetKernelArg(k, ai++, 4, &N); clSetKernelArg(k, ai++, 4, &K);
+                size_t ls[][2] = { { 0, 0 }, { 4, 4 }, { 8, 4 }, { 4, 8 }, { 16, 2 }, { 2, 16 }, { 8, 8 }, { 16, 4 }, { 32, 1 } };
+                for (int li = 0; li < 9; li++) {
+                    size_t g2[2] = { (size_t)G, (size_t)(N + RT - 1) / RT };
+                    if (li) { g2[0] = (g2[0] + ls[li][0] - 1) / ls[li][0] * ls[li][0]; g2[1] = (g2[1] + ls[li][1] - 1) / ls[li][1] * ls[li][1]; }
+                    double t = run(k, 2, g2, li ? ls[li] : NULL, 6);
+                    if (t <= 0) continue;
+                    double err = 0;
+                    if (li == 0) { CK(clEnqueueReadBuffer(q, D, 1, 0, (size_t)N * M * 4, out, 0, NULL, NULL)); err = relerr(out, P.refq, (size_t)N * M); }
+                    double gops = flop / t * 1e-9;
+                    printf("%-9s H0=%d lws %2zux%-2zu : %7.2f ms %6.1f GOPS%s", nm, H0, ls[li][0], ls[li][1], t * 1e3, gops, li ? "\n" : "");
+                    if (li == 0) printf(" err %.2e\n", err);
+                    if (gops > best) { best = gops; snprintf(bestn, sizeof bestn, "%s H0=%d lws %zux%zu", nm, H0, ls[li][0], ls[li][1]); }
+                }
+                clReleaseKernel(k);
+            } else printf("%s H0=%d: build/create failed\n", nm, H0);
+            if (p) clReleaseProgram(p);
+            clReleaseMemObject(W); clReleaseMemObject(WD); fflush(stdout);
+        }
+        printf("BEST M=%d N=%d K=%d: %s %.1f GOPS\n", M, N, K, bestn, best);
+        clReleaseMemObject(Xq); clReleaseMemObject(xd); clReleaseMemObject(D); free(out); free(Wr); free(wdr);
+        free(P.W); free(P.wd); free(P.X); free(P.Xq); free(P.xd); free(P.ref); free(P.refq);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) dir = argv[1];
     const char *what = argc > 2 ? argv[2] : "all";
@@ -350,5 +404,6 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "all") || !strcmp(what, "gemm")) gemms();
     if (!strcmp(what, "round2")) round2();
     if (!strcmp(what, "round3")) round3();
+    if (!strcmp(what, "round4")) round4();
     return 0;
 }
