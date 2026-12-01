@@ -1,0 +1,146 @@
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -309,6 +309,57 @@
+     if (n0+2 < N) { global float *d = (global float *)(D + (n0+2)*nb1); if (m0+0 < M) d[m0+0] = s02; if (m0+1 < M) d[m0+1] = s12; if (m0+2 < M) d[m0+2] = s22; if (m0+3 < M) d[m0+3] = s32; }
+     if (n0+3 < N) { global float *d = (global float *)(D + (n0+3)*nb1); if (m0+0 < M) d[m0+0] = s03; if (m0+1 < M) d[m0+1] = s13; if (m0+2 < M) d[m0+2] = s23; if (m0+3 < M) d[m0+3] = s33; }
+ }
++// v5 attention: B (Q or softmax(KQ)) converted to fp16 first, products in fp16 per 8, sums in float.
++kernel void kernel_mali_cvt_b16(global const char *b0, ulong offb, global half *o, int K, int N, int ne12,
++        ulong nb11, ulong nb12, ulong nb13) {
++    const int k = get_global_id(0), n = get_global_id(1), z = get_global_id(2);
++    if (k >= K) return;
++    const int i2 = z % ne12, i3 = z / ne12;
++    const float v = *(global const float *)(b0 + offb + i3*nb13 + i2*nb12 + n*nb11 + (size_t)k*4);
++    o[((size_t)z*N + n)*K + k] = (half)v;
++}
++#define H8DOT(a,b) (float)(dot((a).lo,(b).lo) + dot((a).hi,(b).hi))
++kernel void kernel_mali_att3_f16(global const char *a0, ulong offa, global const half *B, int K, int M, int N, int ne12,
++        ulong nb01, ulong nb02, ulong nb03, global char *d0, ulong offd, ulong nb1, ulong nb2, ulong nb3, int r2, int r3) {
++    const int m0 = get_global_id(0)*4, n0 = get_global_id(1)*4, z = get_global_id(2);
++    if (m0 >= M || n0 >= N) return;
++    const int i2 = z % ne12, i3 = z / ne12;
++    global const char *A = a0 + offa + (i2/r2)*nb02 + (i3/r3)*nb03;
++    global const half *Bz = B + (size_t)z*N*K;
++    global const half *p0 = (global const half *)(A + min(m0+0, M-1)*nb01);
++    global const half *p1 = (global const half *)(A + min(m0+1, M-1)*nb01);
++    global const half *p2 = (global const half *)(A + min(m0+2, M-1)*nb01);
++    global const half *p3 = (global const half *)(A + min(m0+3, M-1)*nb01);
++    global const half *q0 = Bz + (size_t)min(n0+0, N-1)*K;
++    global const half *q1 = Bz + (size_t)min(n0+1, N-1)*K;
++    global const half *q2 = Bz + (size_t)min(n0+2, N-1)*K;
++    global const half *q3 = Bz + (size_t)min(n0+3, N-1)*K;
++    float s00=0.0f, s01=0.0f, s02=0.0f, s03=0.0f, s10=0.0f, s11=0.0f, s12=0.0f, s13=0.0f;
++    float s20=0.0f, s21=0.0f, s22=0.0f, s23=0.0f, s30=0.0f, s31=0.0f, s32=0.0f, s33=0.0f;
++    int k = 0;
++    for (; k + 8 <= K; k += 8) {
++        const half8 a0 = vload8(0, p0 + k), a1 = vload8(0, p1 + k), a2 = vload8(0, p2 + k), a3 = vload8(0, p3 + k);
++        const half8 b0 = vload8(0, q0 + k), b1 = vload8(0, q1 + k), b2 = vload8(0, q2 + k), b3 = vload8(0, q3 + k);
++        s00 += H8DOT(a0,b0); s01 += H8DOT(a0,b1); s02 += H8DOT(a0,b2); s03 += H8DOT(a0,b3);
++        s10 += H8DOT(a1,b0); s11 += H8DOT(a1,b1); s12 += H8DOT(a1,b2); s13 += H8DOT(a1,b3);
++        s20 += H8DOT(a2,b0); s21 += H8DOT(a2,b1); s22 += H8DOT(a2,b2); s23 += H8DOT(a2,b3);
++        s30 += H8DOT(a3,b0); s31 += H8DOT(a3,b1); s32 += H8DOT(a3,b2); s33 += H8DOT(a3,b3);
++    }
++    for (; k < K; k++) {
++        const float a0 = p0[k], a1 = p1[k], a2 = p2[k], a3 = p3[k];
++        const float b0 = q0[k], b1 = q1[k], b2 = q2[k], b3 = q3[k];
++        s00 += a0*b0; s01 += a0*b1; s02 += a0*b2; s03 += a0*b3;
++        s10 += a1*b0; s11 += a1*b1; s12 += a1*b2; s13 += a1*b3;
++        s20 += a2*b0; s21 += a2*b1; s22 += a2*b2; s23 += a2*b3;
++        s30 += a3*b0; s31 += a3*b1; s32 += a3*b2; s33 += a3*b3;
++    }
++    global char *D = d0 + offd + i2*nb2 + i3*nb3;
++#define ST3(i,j,v) if (m0+(i) < M && n0+(j) < N) ((global float *)(D + (size_t)(n0+(j))*nb1))[m0+(i)] = (v);
++    ST3(0,0,s00) ST3(1,0,s10) ST3(2,0,s20) ST3(3,0,s30)
++    ST3(0,1,s01) ST3(1,1,s11) ST3(2,1,s21) ST3(3,1,s31)
++    ST3(0,2,s02) ST3(1,2,s12) ST3(2,2,s22) ST3(3,2,s32)
++    ST3(0,3,s03) ST3(1,3,s13) ST3(2,3,s23) ST3(3,3,s33)
++}
+ kernel void kernel_mali_att2_f32(global const char *a0, ulong offa, global const char *b0, ulong offb, global char *d0, ulong offd,
+         int K, int M, int N, int ne12, ulong nb01, ulong nb02, ulong nb03, ulong nb11, ulong nb12, ulong nb13,
+         ulong nb1, ulong nb2, ulong nb3, int r2, int r3) {
+@@ -1683,6 +1734,8 @@
+     ggml_cl_buffer prealloc_mali_qa, prealloc_mali_da;
+     cl_kernel kernel_mali_mm_f16_strided = nullptr, kernel_mali_mm_f32_strided = nullptr;
+     cl_kernel kernel_mali_att2_f16 = nullptr, kernel_mali_att2_f32 = nullptr;
++    cl_kernel kernel_mali_att3_f16 = nullptr, kernel_mali_cvt_b16 = nullptr;
++    ggml_cl_buffer prealloc_mali_b16;
+     cl_kernel kernel_mali_mm_q8_i8x = nullptr, kernel_mali_mm_q8_rs = nullptr, kernel_mali_rs_q8 = nullptr;
+     cl_kernel kernel_mul_mm_q4_k_f32_l4_lm;
+     cl_kernel kernel_mul_mm_q5_k_f32_l4_lm;
+@@ -4913,6 +4966,10 @@
+                 if (err != CL_SUCCESS) backend_ctx->kernel_mali_mm_f32_strided = nullptr;
+                 backend_ctx->kernel_mali_att2_f16 = clCreateKernel(prog, "kernel_mali_att2_f16", &err);
+                 if (err != CL_SUCCESS) backend_ctx->kernel_mali_att2_f16 = nullptr;
++                backend_ctx->kernel_mali_att3_f16 = clCreateKernel(prog, "kernel_mali_att3_f16", &err);
++                if (err != CL_SUCCESS) backend_ctx->kernel_mali_att3_f16 = nullptr;
++                backend_ctx->kernel_mali_cvt_b16 = clCreateKernel(prog, "kernel_mali_cvt_b16", &err);
++                if (err != CL_SUCCESS) backend_ctx->kernel_mali_cvt_b16 = nullptr;
+                 backend_ctx->kernel_mali_att2_f32 = clCreateKernel(prog, "kernel_mali_att2_f32", &err);
+                 if (err != CL_SUCCESS) backend_ctx->kernel_mali_att2_f32 = nullptr;
+             }
+@@ -33730,7 +33787,64 @@
+ static bool ggml_cl_mul_mat_mali_strided(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     if (!g_cl_is_mali || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+     // GGML_OPENCL_MALI_ATT=1: old kernel (float8 accumulators, spills on r20p0); default: att2 (4x4 scalar accumulators, dot over 4)
+-    static const int att_v = getenv("GGML_OPENCL_MALI_ATT") ? atoi(getenv("GGML_OPENCL_MALI_ATT")) : 2;
++    // GGML_OPENCL_MALI_ATT: 3 (default) = att3 (fp16 products, B converted first) for f16 A, 2 = att2, 1 = old kernel
++    static const int att_v = getenv("GGML_OPENCL_MALI_ATT") ? atoi(getenv("GGML_OPENCL_MALI_ATT")) : 3;
++    if (att_v == 3 && src0->type == GGML_TYPE_F16 && backend_ctx->kernel_mali_att3_f16 && backend_ctx->kernel_mali_cvt_b16 &&
++        src0->nb[0] == sizeof(ggml_fp16_t) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
++        src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0) {
++        ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
++        ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
++        ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
++        cl_ulong offa = extra0->offset + src0->view_offs, offb = extra1->offset + src1->view_offs, offd = extrad->offset + dst->view_offs;
++        int K = src0->ne[0], M = src0->ne[1], N = src1->ne[1], ne12 = src1->ne[2];
++        int r2 = src1->ne[2] / src0->ne[2], r3 = src1->ne[3] / src0->ne[3];
++        int Z = src1->ne[2]*src1->ne[3];
++        cl_ulong nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
++        cl_ulong nb11 = src1->nb[1], nb12 = src1->nb[2], nb13 = src1->nb[3];
++        cl_ulong nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
++        backend_ctx->prealloc_mali_b16.allocate(backend_ctx->context, (size_t)Z*N*K*sizeof(cl_half));
++        cl_kernel ck = backend_ctx->kernel_mali_cvt_b16;
++        int a = 0;
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(cl_mem), &extra1->data_device));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(cl_ulong), &offb));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(cl_mem), &backend_ctx->prealloc_mali_b16.buffer));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(int), &K));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(int), &N));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(int), &ne12));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(cl_ulong), &nb11));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(cl_ulong), &nb12));
++        CL_CHECK(clSetKernelArg(ck, a++, sizeof(cl_ulong), &nb13));
++        size_t cl_[] = {64, 1, 1};
++        size_t cg[] = {(size_t)CEIL_DIV(K, 64)*64, (size_t)N, (size_t)Z};
++        backend_ctx->enqueue_ndrange_kernel(ck, 3, cg, cl_, dst);
++        cl_kernel kernel = backend_ctx->kernel_mali_att3_f16;
++        a = 0;
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &extra0->data_device));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offa));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_mali_b16.buffer));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &K));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &M));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &N));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &ne12));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb01));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb02));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb03));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &extrad->data_device));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offd));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb1));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb2));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb3));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &r2));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &r3));
++        // GGML_OPENCL_MALI_ATT3_LWS=AxB (default 2x16, measured best on G76)
++        static size_t l0 = 2, l1 = 16;
++        static bool l_init = [] { if (const char * e = getenv("GGML_OPENCL_MALI_ATT3_LWS")) sscanf(e, "%zux%zu", &l0, &l1); return true; }();
++        (void)l_init;
++        size_t lws[] = {l0, l1, 1};
++        size_t gws[] = {(size_t)CEIL_DIV(CEIL_DIV(M, 4), (int)l0)*l0, (size_t)CEIL_DIV(CEIL_DIV(N, 4), (int)l1)*l1, (size_t)Z};
++        backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
++        return true;
++    }
+     cl_kernel kernel = nullptr;
+     if (att_v == 2) {
+         kernel = src0->type == GGML_TYPE_F16 ? backend_ctx->kernel_mali_att2_f16 :
