@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 26e65e5b8..bed9074a7 100644
+index 26e65e5b8..206058b24 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -60,10 +60,427 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
@@ -1262,7 +1262,7 @@ index 26e65e5b8..bed9074a7 100644
 +    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int), &r3));
 +    size_t gws[] = {(size_t)CEIL_DIV(M, 4), (size_t)CEIL_DIV(N, 4), (size_t)(src1->ne[2]*src1->ne[3])};
 +    // GGML_OPENCL_MALI_ATT_LWS=AxB: work-group (A, B, 1); the global size is rounded up (the kernel bounds-checks).
-+    static int att_l0 = 0, att_l1 = 0;
++    static int att_l0 = 4, att_l1 = 4; // v4 default 4x4 (measured best on G76); GGML_OPENCL_MALI_ATT_LWS=0x0 = driver choice
 +    static bool att_l_init = false;
 +    if (!att_l_init) { att_l_init = true; if (const char * e = getenv("GGML_OPENCL_MALI_ATT_LWS")) sscanf(e, "%dx%d", &att_l0, &att_l1); }
 +    if (att_l0 > 0 && att_l1 > 0) {
