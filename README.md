@@ -111,6 +111,11 @@ also runs much cooler.
 
 The GPU set was smaller: 57 queries, 100 titles and 10 of the 80 chunks.
 
+## Benchmarks
+
+The microbenchmark for the Q8_0 kernels and the scripts behind the numbers
+above are in [bench/](bench/).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). llama.cpp is also MIT-licensed:
